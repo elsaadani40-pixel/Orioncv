@@ -1,0 +1,211 @@
+'use client';
+
+import { useState, useRef, useMemo, Suspense } from 'react';
+import dynamic from 'next/dynamic';
+import { DragDropProvider } from '@/components/cv/DragDropProvider';
+import { useCVStore } from '@/store/cvStore';
+import { useCVBuilderStore } from '@/lib/resume/store/cv-builder.store';
+import { supabase } from '@/lib/supabase/client';
+import { saveCV } from '@/app/actions/saveCV';
+import { exportToPDF } from '@/lib/resume/export/pdf.exporter';
+import { CVMapper } from '@/lib/resume/core/cv.mapper';
+import { RenderEngine } from '@/lib/resume/engine/render.engine';
+import { getTemplate } from '@/lib/resume/templates/registry';
+import toast, { Toaster } from 'react-hot-toast';
+import { FiSave, FiDownload, FiEye, FiEyeOff, FiChevronLeft, FiPlus, FiTrash2, FiStar, FiTrendingUp, FiAward, FiGrid, FiGripVertical, FiShare2 } from 'react-icons/fi';
+import { Droppable, Draggable } from '@hello-pangea/dnd';
+import { ErrorBoundary } from '@/components/ui/ErrorBoundary';
+import { SkillsSection } from '@/components/cv/sections/SkillsSection';
+import { ExperienceSection } from '@/components/cv/sections/ExperienceSection';
+import { EducationSection } from '@/components/cv/sections/EducationSection';
+import { ProjectsSection } from '@/components/cv/sections/ProjectsSection';
+import { PreviewPanel } from './components/PreviewPanel';
+
+// تحميل ديناميكي للقوالب (لم نعد بحاجة لها لأننا نستخدم نظام العرض الجديد،
+// لكن سنبقيها للتوافق مع الكود القديم في حالة استخدامها في أي مكان آخر)
+const Template1 = dynamic(() => import('@/components/templates/Template1'), { loading: () => <div>Loading...</div>, ssr: false });
+const Template2 = dynamic(() => import('@/components/templates/Template2'), { loading: () => <div>Loading...</div>, ssr: false });
+const Template3 = dynamic(() => import('@/components/templates/Template3'), { loading: () => <div>Loading...</div>, ssr: false });
+
+const templatesList = [
+  { id: 1, name: 'قالب عصري', component: Template1, colors: { primary: '#FF5E59', secondary: '#FF8C42' } },
+  { id: 2, name: 'قالب كلاسيكي', component: Template2, colors: { primary: '#2C3E50', secondary: '#34495E' } },
+  { id: 3, name: 'قالب تقني', component: Template3, colors: { primary: '#1A1A2E', secondary: '#16213E' } },
+];
+
+export default function CVBuilderPage() {
+  const [selectedTemplate, setSelectedTemplate] = useState<number | null>(null);
+  const [previewMode, setPreviewMode] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [shareLink, setShareLink] = useState<string | null>(null);
+  const [user, setUser] = useState<any>(null);
+  const previewRef = useRef<HTMLDivElement>(null);
+
+  const {
+    fullName, title, email, phone, location, summary,
+    skills, experiences, education, projects,
+    setFullName, setTitle, setEmail, setPhone, setLocation, setSummary,
+    addSkill, removeSkill,
+    addExperience, updateExperience, removeExperience,
+    addEducation, updateEducation, removeEducation,
+    addProject, updateProject, removeProject, reset
+  } = useCVStore();
+
+  const { selectedTemplateId, setTemplate } = useCVBuilderStore();
+
+  // تحويل بيانات الـ store إلى CVData (للاستخدام في تصدير PDF)
+  const cvDataForExport = useMemo(() => {
+    const formData = {
+      fullName, title, email, phone, location, summary,
+      skills: skills.map(s => ({ name: s, level: 80 })),
+      experiences: experiences.map(exp => ({ ...exp, current: !exp.endDate })),
+      education: education.map(edu => ({ ...edu, current: !edu.endDate })),
+      projects,
+    };
+    return CVMapper.fromFormData(formData);
+  }, [fullName, title, email, phone, location, summary, skills, experiences, education, projects]);
+
+  // دالة تصدير PDF الجديدة (تستخدم نظام العرض الهجين)
+  const handleExportPDF = async () => {
+    setExporting(true);
+    const toastId = toast.loading('جاري إنشاء PDF باستخدام المحرك المتقدم...');
+    try {
+      const template = getTemplate(selectedTemplateId);
+      if (!template) throw new Error('لم يتم العثور على القالب');
+      const renderTree = RenderEngine.buildRenderTree(cvDataForExport, template);
+      const pdfBuffer = await exportToPDF(renderTree);
+      const blob = new Blob([pdfBuffer], { type: 'application/pdf' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${fullName || 'CV'}_Orion.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      toast.success('تم تصدير PDF بنجاح');
+    } catch (err: any) {
+      console.error(err);
+      toast.error(err.message || 'فشل التصدير');
+    } finally {
+      toast.dismiss(toastId);
+      setExporting(false);
+    }
+  };
+
+  const handleSave = async () => {
+    if (!user) { toast.error('⚠️ يرجى تسجيل الدخول أولاً'); return; }
+    setSaving(true);
+    const toastId = toast.loading('جاري الحفظ...');
+    try {
+      const cvData = {
+        fullName, title, email, phone, location, summary,
+        skills, experiences, education, projects, templateId: selectedTemplate || 1
+      };
+      const result = await saveCV(cvData);
+      if (!result.success) throw new Error(result.error);
+      const link = `${window.location.origin}/share/${result.slug}`;
+      setShareLink(link);
+      toast.success('تم الحفظ بنجاح!');
+    } catch (err: any) {
+      toast.error(err.message || 'فشل الحفظ');
+    } finally {
+      toast.dismiss(toastId);
+      setSaving(false);
+    }
+  };
+
+  const copyShareLink = () => {
+    if (shareLink) {
+      navigator.clipboard.writeText(shareLink).then(() => toast.success('تم نسخ الرابط')).catch(() => toast.error('فشل النسخ'));
+    }
+  };
+
+  useEffect(() => {
+    supabase.auth.getUser().then(({ data }) => setUser(data.user));
+  }, []);
+
+  // تحديث القالب المختار في متجر النظام الجديد عند تغيير القالب
+  useEffect(() => {
+    if (selectedTemplate) {
+      const templateId = selectedTemplate === 1 ? 'newsweek' : selectedTemplate === 2 ? 'modern' : 'newsweek';
+      setTemplate(templateId);
+    }
+  }, [selectedTemplate, setTemplate]);
+
+  if (!selectedTemplate) {
+    return (
+      <div className="min-h-screen bg-gray-50 dark:bg-gray-900 py-12 px-4">
+        <Toaster position="top-center" />
+        <div className="max-w-6xl mx-auto text-center">
+          <h1 className="text-4xl font-bold bg-gradient-to-r from-primary to-primary/70 bg-clip-text text-transparent">اختر قالب سيرتك الذاتية</h1>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-8 mt-12">
+            {templatesList.map(tpl => (
+              <div key={tpl.id} onClick={() => setSelectedTemplate(tpl.id)} className="group bg-white dark:bg-gray-800 rounded-2xl shadow-md hover:shadow-2xl transition-all cursor-pointer p-6">
+                <div className="h-32 rounded-xl mb-4 bg-gradient-to-r" style={{ backgroundImage: `linear-gradient(135deg, ${tpl.colors.primary}, ${tpl.colors.secondary})` }}></div>
+                <h3 className="text-xl font-semibold dark:text-white">{tpl.name}</h3>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <DragDropProvider>
+      <div className="min-h-screen bg-gray-50 dark:bg-gray-900 py-8 px-4 sm:px-6 lg:px-8">
+        <Toaster position="top-center" />
+        <div className="max-w-7xl mx-auto">
+          <div className="flex flex-wrap justify-between items-center gap-4 mb-6">
+            <button onClick={() => { setSelectedTemplate(null); reset(); setShareLink(null); }} className="flex items-center gap-1 bg-white dark:bg-gray-800 border dark:border-gray-700 rounded-full px-4 py-2 shadow-sm dark:text-white"><FiChevronLeft /> العودة</button>
+            <div className="flex gap-3">
+              <button onClick={() => setPreviewMode(!previewMode)} className="flex items-center gap-1 bg-white dark:bg-gray-800 border dark:border-gray-700 rounded-full px-4 py-2 dark:text-white">{previewMode ? <FiEyeOff /> : <FiEye />} {previewMode ? 'إخفاء' : 'معاينة'}</button>
+              <button onClick={handleExportPDF} disabled={exporting} className="flex items-center gap-1 bg-green-500 text-white rounded-full px-4 py-2 disabled:opacity-50"><FiDownload /> {exporting ? 'جاري...' : 'PDF'}</button>
+              <button onClick={handleSave} disabled={saving} className="btn-gradient flex items-center gap-1 rounded-full px-5 py-2"><FiSave /> حفظ</button>
+            </div>
+          </div>
+          {shareLink && (
+            <div className="mb-4 p-3 bg-green-50 dark:bg-green-900/30 border border-green-200 dark:border-green-800 rounded-xl flex justify-between items-center">
+              <span className="text-green-700 dark:text-green-300 text-sm truncate">رابط المشاركة: {shareLink}</span>
+              <button onClick={copyShareLink} className="text-green-600 dark:text-green-400 text-sm font-medium">نسخ الرابط</button>
+            </div>
+          )}
+          <div className={`grid ${previewMode ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1'} gap-8`}>
+            {/* نموذج الإدخال (نفسه) */}
+            <div className="bg-white dark:bg-gray-800 rounded-2xl shadow-xl p-6">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <input type="text" placeholder="الاسم الكامل" value={fullName} onChange={e => setFullName(e.target.value)} className="input-modern dark:bg-gray-700 dark:text-white dark:border-gray-600" />
+                <input type="text" placeholder="المسمى الوظيفي" value={title} onChange={e => setTitle(e.target.value)} className="input-modern dark:bg-gray-700 dark:text-white dark:border-gray-600" />
+                <input type="email" placeholder="البريد الإلكتروني" value={email} onChange={e => setEmail(e.target.value)} className="input-modern dark:bg-gray-700 dark:text-white dark:border-gray-600" />
+                <input type="tel" placeholder="رقم الهاتف" value={phone} onChange={e => setPhone(e.target.value)} className="input-modern dark:bg-gray-700 dark:text-white dark:border-gray-600" />
+                <input type="text" placeholder="الموقع" value={location} onChange={e => setLocation(e.target.value)} className="input-modern dark:bg-gray-700 dark:text-white dark:border-gray-600" />
+              </div>
+              <textarea placeholder="الملخص الاحترافي" rows={4} value={summary} onChange={e => setSummary(e.target.value)} className="input-modern mt-4 dark:bg-gray-700 dark:text-white dark:border-gray-600" />
+
+              <ErrorBoundary fallback={<div className="text-red-500 p-2">حدث خطأ في قسم المهارات</div>}>
+                <SkillsSection skills={skills} onAddSkill={addSkill} onRemoveSkill={removeSkill} />
+              </ErrorBoundary>
+
+              <ErrorBoundary fallback={<div className="text-red-500 p-2">حدث خطأ في قسم الخبرات</div>}>
+                <ExperienceSection experiences={experiences} onUpdate={updateExperience} onRemove={removeExperience} onAdd={addExperience} />
+              </ErrorBoundary>
+
+              <ErrorBoundary fallback={<div className="text-red-500 p-2">حدث خطأ في قسم التعليم</div>}>
+                <EducationSection education={education} onUpdate={updateEducation} onRemove={removeEducation} onAdd={addEducation} />
+              </ErrorBoundary>
+
+              <ErrorBoundary fallback={<div className="text-red-500 p-2">حدث خطأ في قسم المشاريع</div>}>
+                <ProjectsSection projects={projects} onUpdate={updateProject} onRemove={removeProject} onAdd={addProject} />
+              </ErrorBoundary>
+            </div>
+
+            {/* منطقة المعاينة (باستخدام النظام الجديد) */}
+            {previewMode && <PreviewPanel />}
+          </div>
+        </div>
+      </div>
+    </DragDropProvider>
+  );
+}
